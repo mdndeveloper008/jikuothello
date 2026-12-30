@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>立体オセロ</title>
+<style>
+:root{color-scheme:light dark;--bg:#e8ecea;--ink:#17221d;--panel:#f8faf9;--line:#a9b8b0}
+@media(prefers-color-scheme:dark){:root{--bg:#141b18;--ink:#e4ece8;--panel:#1e2723;--line:#425048}}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"Hiragino Sans","Yu Gothic UI",sans-serif;
+  display:grid;grid-template-columns:240px minmax(0,1fr) 220px;gap:12px;padding:12px}
+aside{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:12px;font-size:14px}
+aside label{display:block;margin:10px 0}
+button,select{font:inherit;padding:4px 10px}
+#board{display:block;width:100%;height:62vh}
+#log{display:flex;gap:8px;overflow-x:auto;border-top:1px solid var(--line)}
+#log figure{margin:4px 0;font-size:12px;white-space:nowrap}
+#log svg{display:block;height:24vh;width:11vh}
+#graph{width:100%;height:160px}
+polygon.cell{fill:var(--board);stroke:#0007;stroke-width:.04}
+polygon.mark{fill:#d4a017}
+polygon.go{cursor:pointer}
+text{fill:var(--ink);font-size:.8px}
+@media(max-width:850px){body{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<aside>
+  <div id="stats"></div>
+  <p>石の比率の推移</p>
+  <svg id="graph" viewBox="0 0 100 100" preserveAspectRatio="none"></svg>
+</aside>
+<main>
+  <p id="status" aria-live="polite"></p>
+  <button id="skip" hidden>遡及の一石を使わない</button>
+  <svg id="board"></svg>
+  <div id="log"></div>
+</main>
+<aside>
+  <button id="resign">投了</button>
+  <label>盤の大きさ <select id="size"><option value="4">4×4×4</option><option value="8">8×8×4</option></select></label>
+  <button id="new">新しいゲーム</button>
+  <label><input type="checkbox" id="cpuW"> <span id="nameW"></span>をAI（先攻）</label>
+  <label><input type="checkbox" id="cpuB" checked> <span id="nameB"></span>をAI（後攻）</label>
+  <label>石の色 <select id="preset"></select></label>
+  <label>盤の色 <input type="color" id="color" value="#2e8b57"></label>
+</aside>
+<script>
+// ---------- パラメータ ----------
+const LAYERS = 4, ROT_Z = 60, ROT_X = 45, CAMERA = 20, AI_DELAY = 500;
+// [後攻の名前, 色, 先攻の名前, 色]（互いに補色）
+const PRESETS = [["黒","#111111","白","#eeeeee"],["赤","#e53935","シアン","#1ac6ca"],
+  ["青","#1e40c8","黄","#e1bf37"],["緑","#2ead4b","マゼンタ","#d152b4"],["橙","#ff8c00","空色","#0073ff"]];
+
+const $ = id => document.getElementById(id);
+let S, pending = null, busy = false, names, colors;
+
+// ---------- 盤の描画（PySide6版と同じ投影） ----------
+function project(n, x, y) {
+  const z = ROT_Z * Math.PI / 180, t = ROT_X * Math.PI / 180, px = x - n / 2, py = y - n / 2;
+  const rx = px * Math.cos(z) - py * Math.sin(z), ry = px * Math.sin(z) + py * Math.cos(z);
+  const k = CAMERA / (CAMERA - ry * Math.sin(t));
+  return [rx * k, ry * Math.cos(t) * k];
+}
+
+function draw(svg, cells, marks = new Set(), legal = new Set(), onPick = null) {
+  const n = cells[0].length, ends = [[0,0],[n,0],[0,n],[n,n]].map(p => project(n, ...p));
+  const w = Math.max(...ends.map(p => Math.abs(p[0]))), top = Math.min(...ends.map(p => p[1]));
+  const span = Math.max(...ends.map(p => p[1])) - top + .5;
+  svg.setAttribute("viewBox", `${-w - 2} 0 ${2 * w + 3} ${span * LAYERS}`);
+  svg.innerHTML = "";
+  const add = (tag, attrs) => {
+    const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+    svg.appendChild(e);
+    return e;
+  };
+  for (let z = LAYERS - 1; z >= 0; z--) {
+    const dy = (LAYERS - 1 - z) * span - top + .25;
+    const pts = list => list.map(([x, y]) => { const p = project(n, x, y); return `${p[0]},${p[1] + dy}`; }).join(" ");
+    add("text", {x: -w - 1.8, y: dy}).textContent = `${z + 1}段`;
+    cells[z].forEach((row, r) => row.forEach((v, c) => {
+      const key = `${z},${r},${c}`;
+      const cell = add("polygon", {points: pts([[c,r],[c+1,r],[c+1,r+1],[c,r+1]]),
+        class: "cell" + (marks.has(key) ? " mark" : "") + (legal.has(key) ? " go" : "")});
+      const disc = radius => Array.from({length: 24}, (_, i) =>
+        [c + .5 + radius * Math.cos(i * Math.PI / 12), r + .5 + radius * Math.sin(i * Math.PI / 12)]);
+      const stone = v ? add("polygon", {points: pts(disc(.4)), fill: colors[v], stroke: "#333", "stroke-width": .04})
+        : legal.has(key) ? add("polygon", {points: pts(disc(.13)), fill: "#0006"}) : null;
+      if (onPick) for (const e of [cell, stone]) if (e) e.onclick = () => onPick(key);
+    }));
+  }
+}
+
+// ---------- 画面の更新 ----------
+const cpu = turn => $(turn === 1 ? "cpuB" : "cpuW").checked;
+const winnerText = () => S.winner ? `${names[S.winner]}の勝ち` : "引き分け";
+
+function render() {
+  const p = PRESETS[$("preset").value];
+  names = {"1": p[0], "-1": p[2]};
+  colors = {"1": p[1], "-1": p[3]};
+  $("nameB").textContent = names[1];
+  $("nameW").textContent = names[-1];
+  document.body.style.setProperty("--board", $("color").value);
+  $("size").value = S.size;
+
+  if (pending) {       // 着手後の盤を見せて、遡及の対象を選ぶ
+    const cells = structuredClone(S.cells);
+    for (const [z, r, c] of [pending.pos, ...pending.flips]) cells[z][r][c] = S.turn;
+    const targets = new Map(pending.targets.map(t => [t.pos.join(), t]));
+    draw($("board"), cells, new Set(targets.keys()), new Set(),
+         key => targets.has(key) && send("move", {pos: pending.pos, retro: targets.get(key).pos}));
+    $("status").textContent = `${names[S.turn]}: 遡及の一石を使う石（黄色）を選んでください。得点差の増分 ` +
+      pending.targets.map(({pos: [z, r, c], gain}) => `${z + 1}段${"abcdefgh"[c]}${r + 1} +${gain}`).join("、");
+  } else {
+    const legal = new Map(cpu(S.turn) || busy ? [] : S.moves.map(m => [m.pos.join(), m]));
+    draw($("board"), S.cells, new Set(), new Set(legal.keys()), key => {
+      const m = legal.get(key);
+      if (!m) return;
+      if (m.targets.length) { pending = m; render(); }
+      else send("move", {pos: m.pos, retro: null});
+    });
+    $("status").textContent = S.over ? (S.resigned ? `${names[S.resigned]}の投了。` : "終局。") + winnerText()
+      : `${names[S.turn]}の番` + (cpu(S.turn) ? `（AIが考え中。最大${S.seconds}秒）` : "");
+  }
+  $("skip").hidden = !pending;
+
+  const [b, w] = S.series.at(-1);
+  $("stats").innerHTML = `<p>対戦盤の石<br>${names[1]} ${S.counts[0]}　${names[-1]} ${S.counts[1]}</p>
+    <p>対戦盤と遡及の記録の合計（勝敗）<br>${names[1]} ${b}　${names[-1]} ${w}</p>
+    <p>遡及の一石<br>${[1, -1].map(c => `${names[c]} ${S.used.includes(c) ? "使用済" : "未使用"}`).join("　")}</p>`;
+  const steps = Math.max(S.series.length - 1, 1);
+  const curve = (S.series.length > 1 ? S.series : [S.series[0], S.series[0]])
+    .map(([x, y], i) => `${100 * i / steps},${100 - 100 * x / (x + y)}`).join(" ");
+  $("graph").innerHTML = `<rect width="100" height="100" fill="${colors[-1]}"/>
+    <polygon points="0,100 ${curve} 100,100" fill="${colors[1]}"/>
+    <line x1="0" x2="100" y1="50" y2="50" stroke="#888" stroke-dasharray="3"/>`;
+
+  // ログ：黄色は遡及で書き換えられたマス
+  $("log").innerHTML = "";
+  S.log.forEach((entry, i) => {
+    const figure = document.createElement("figure"), svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    figure.append(`[${i}] ${entry.color ? names[entry.color] + " " : ""}${entry.text}`, svg);
+    const changed = new Set();
+    entry.cells.forEach((layer, z) => layer.forEach((row, r) => row.forEach((v, c) => {
+      if (v !== entry.true[z][r][c]) changed.add(`${z},${r},${c}`);
+    })));
+    draw(svg, entry.cells, changed);
+    $("log").appendChild(figure);
+  });
+  $("log").scrollLeft = $("log").scrollWidth;
+
+  const humans = [1, -1].filter(c => !cpu(c));
+  $("resign").disabled = S.over || !humans.length;
+}
+
+// ---------- 通信 ----------
+async function send(path, body = {}) {
+  if (busy && (path === "ai" || path === "move")) return;   // 投了と新規は考慮中も受け付ける
+  busy = true;
+  pending = null;
+  try {
+    const res = await fetch("/api/" + path, path === "state" ? {} :
+      {method: "POST", headers: {"Content-Type": "application/json"},
+       body: JSON.stringify({id: S?.id, ...body})});
+    S = await res.json();
+  } catch {
+    $("status").textContent = "サーバーに接続できません。othello_web.py を起動して再読み込みしてください。";
+    busy = false;
+    return;
+  }
+  busy = false;
+  render();
+  next();
+}
+
+function next() {      // AIの番なら少し待って着手させる
+  clearTimeout(next.timer);
+  next.timer = setTimeout(() => {
+    if (!busy && !S.over && cpu(S.turn)) { render(); send("ai"); }
+  }, AI_DELAY);
+}
+
+PRESETS.forEach((p, i) => $("preset").add(new Option(`${p[0]} × ${p[2]}`, i)));
+$("skip").onclick = () => send("move", {pos: pending.pos, retro: null});
+$("new").onclick = () => send("new", {size: Number($("size").value)});
+$("size").onchange = $("new").onclick;
+$("resign").onclick = () => {
+  const humans = [1, -1].filter(c => !cpu(c));
+  const color = humans.length === 1 ? humans[0] : S.turn;
+  if (confirm(`${names[color]}が投了しますか？`)) send("resign", {color});
+};
+$("preset").onchange = $("color").oninput = () => render();
+$("cpuB").onchange = $("cpuW").onchange = () => { pending = null; render(); next(); };
+send("state");
+</script>
+</body>
+</html>
